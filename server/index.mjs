@@ -84,6 +84,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
       wins: room.scores[m.name] || 0,
     }));
 
+    const deadlineInMs = room.deadlineAt ? Math.max(0, room.deadlineAt - Date.now()) : null;
     return {
       type: 'state',
       room: {
@@ -94,6 +95,8 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
         members: membersView,
         scores: room.scores,
         deadlineAt: room.deadlineAt || null,
+        deadlineInMs,
+        deadlineTotalMs: room.deadlineTotalMs || null,
       },
       youId: viewerId,
       game: G ? serializeFor(G, viewerId) : null,
@@ -101,7 +104,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
     };
   }
 
-  function broadcast(room) {
+  function broadcast(room, { reschedule = true } = {}) {
     room.lastActive = Date.now();
     const G = room.game;
     // Record session win once when entering GAME_OVER
@@ -110,17 +113,23 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
       const w = byId(G, G.winnerId);
       if (w) room.scores[w.name] = (room.scores[w.name] || 0) + 1;
     }
+    if (reschedule) scheduleRoom(room);
     const events = G ? drainEvents(G) : [];
     for (const m of room.members) {
       if (m.connected && m.ws) {
         sendJSON(m.ws, roomSnapshotFor(room, m.id, events));
       }
     }
-    scheduleRoom(room);
+  }
+
+  function setDeadline(room, ms) {
+    room.deadlineTotalMs = ms;
+    room.deadlineAt = Date.now() + ms;
   }
 
   function scheduleRoom(room) {
     clearRoomTimers(room);
+    room.deadlineTotalMs = null;
     const G = room.game;
     if (room.status !== 'playing' || !G || G.phase === 'GAME_OVER') return;
 
@@ -158,11 +167,26 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
           declareAction(room.game, act.id, d.type, d.target || null, d.guess || null);
           broadcast(room);
         }, 1150);
+      } else if (!act.connected) {
+        // Offline human: short 4s grace for fast F5 reconnect, then auto-act so table never freezes!
+        const graceMs = 4000;
+        setDeadline(room, graceMs);
+        room.phaseTimer = setTimeout(() => {
+          if (!room.game || room.game.phase !== 'ACTION_SELECT') return;
+          const cur = room.game.players[room.game.curIdx];
+          if (!cur || cur.id !== act.id || cur.connected) return;
+          const foes = room.game.players.filter(p => p.id !== cur.id && isAlive(p));
+          if (cur.coins >= (room.game.mode === 'blitz' ? 8 : 10) && foes.length) {
+            declareAction(room.game, cur.id, 'coup', foes[0].id, room.game.guessingCoup ? room.game.activeRoles?.[0] || 'duke' : null);
+          } else {
+            declareAction(room.game, cur.id, 'income');
+          }
+          broadcast(room);
+        }, graceMs);
       } else if (timerMs > 0) {
-        // Optional turn timer for human (only auto-acts with Income or mandatory Coup if AFK)
+        // Turn timer for connected human (auto-acts with Income or mandatory Coup if AFK)
         const turnMs = Math.max(20000, timerMs + 10000);
-        room.deadlineAt = Date.now() + turnMs;
-        pushDeadlines(room);
+        setDeadline(room, turnMs);
         room.phaseTimer = setTimeout(() => {
           if (!room.game || room.game.phase !== 'ACTION_SELECT') return;
           const cur = room.game.players[room.game.curIdx];
@@ -209,8 +233,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
           broadcast(room);
         }, 850);
       } else if (humansWaiting.length > 0 && timerMs > 0) {
-        room.deadlineAt = Date.now() + timerMs;
-        pushDeadlines(room);
+        setDeadline(room, timerMs);
         room.phaseTimer = setTimeout(() => {
           if (!room.game || !['ACTION_CHALLENGE', 'BLOCK_CHALLENGE'].includes(room.game.phase)) return;
           for (const p of eligChal(room.game).filter(x => !x.isBot)) passWindow(room.game, p.id);
@@ -245,8 +268,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
           broadcast(room);
         }, 850);
       } else if (humansWaiting.length > 0 && timerMs > 0) {
-        room.deadlineAt = Date.now() + timerMs;
-        pushDeadlines(room);
+        setDeadline(room, timerMs);
         room.phaseTimer = setTimeout(() => {
           if (!room.game || room.game.phase !== 'BLOCK_WINDOW') return;
           for (const p of eligBlk(room.game).filter(x => !x.isBot)) passWindow(room.game, p.id);
@@ -258,32 +280,68 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
 
     if (G.phase === 'LOSE_INFLUENCE' && G.loss) {
       const lp = byId(G, G.loss.playerId);
-      if (lp && (lp.isBot || !lp.connected)) {
+      if (!lp) return;
+      if (lp.isBot || !lp.connected) {
         room.botTimer = setTimeout(() => {
           if (!room.game || room.game.phase !== 'LOSE_INFLUENCE') return;
           const c = botPickLossCard(lp);
           if (c) resolveLoss(room.game, lp.id, c.id);
           broadcast(room);
-        }, lp.isBot ? 900 : 1200);
+        }, lp.isBot ? 900 : 1800);
+      } else if (timerMs > 0) {
+        const waitMs = Math.max(20000, timerMs + 5000);
+        setDeadline(room, waitMs);
+        room.phaseTimer = setTimeout(() => {
+          if (!room.game || room.game.phase !== 'LOSE_INFLUENCE' || !room.game.loss) return;
+          const cur = byId(room.game, room.game.loss.playerId);
+          const c = cur && botPickLossCard(cur);
+          if (c) resolveLoss(room.game, cur.id, c.id);
+          broadcast(room);
+        }, waitMs);
       }
       return;
     }
 
     if (G.phase === 'AMBASSADOR_EXCHANGE' && G.exchange) {
       const ep = byId(G, G.exchange.playerId);
-      if (ep && (ep.isBot || !ep.connected)) {
+      if (!ep) return;
+      if (ep.isBot || !ep.connected) {
         room.botTimer = setTimeout(() => {
           if (!room.game || room.game.phase !== 'AMBASSADOR_EXCHANGE') return;
           resolveExchange(room.game, ep.id, botPickExchangeKeep(room.game, ep));
           broadcast(room);
-        }, 1000);
+        }, ep.isBot ? 1000 : 1800);
+      } else if (timerMs > 0) {
+        const waitMs = Math.max(25000, timerMs + 10000);
+        setDeadline(room, waitMs);
+        room.phaseTimer = setTimeout(() => {
+          if (!room.game || room.game.phase !== 'AMBASSADOR_EXCHANGE' || !room.game.exchange) return;
+          const cur = byId(room.game, room.game.exchange.playerId);
+          if (cur) resolveExchange(room.game, cur.id, botPickExchangeKeep(room.game, cur));
+          broadcast(room);
+        }, waitMs);
       }
+      return;
     }
-  }
 
-  function pushDeadlines(room) {
-    for (const m of room.members) {
-      if (m.connected && m.ws) sendJSON(m.ws, { type: 'deadline', deadlineAt: room.deadlineAt });
+    if (G.phase === 'INQUISITOR_SPY' && G.spyState) {
+      const sp = byId(G, G.spyState.actorId);
+      if (!sp) return;
+      if (sp.isBot || !sp.connected) {
+        room.botTimer = setTimeout(() => {
+          if (!room.game || room.game.phase !== 'INQUISITOR_SPY') return;
+          resolveSpy(room.game, sp.id, false);
+          broadcast(room);
+        }, 1500);
+      } else if (timerMs > 0) {
+        const waitMs = Math.max(20000, timerMs + 5000);
+        setDeadline(room, waitMs);
+        room.phaseTimer = setTimeout(() => {
+          if (!room.game || room.game.phase !== 'INQUISITOR_SPY' || !room.game.spyState) return;
+          resolveSpy(room.game, room.game.spyState.actorId, false);
+          broadcast(room);
+        }, waitMs);
+      }
     }
   }
 
@@ -329,9 +387,15 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
     let boundMember = null;
 
     ws.on('message', (raw) => {
+      ws.isAlive = true;
       let msg;
       try { msg = JSON.parse(String(raw)); } catch { sendJSON(ws, { type: 'error', msg: 'Mensagem inválida.' }); return; }
       if (!msg || typeof msg.type !== 'string') return;
+
+      if (msg.type === 'ping') {
+        sendJSON(ws, { type: 'pong', ts: Date.now() });
+        return;
+      }
 
       // 1. CREATE ROOM
       if (msg.type === 'create_room') {
@@ -355,6 +419,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
           botTimer: null,
           phaseTimer: null,
           deadlineAt: null,
+          deadlineTotalMs: null,
           lastActive: Date.now(),
         };
         rooms.set(code, room);
@@ -374,6 +439,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
         if (msg.token) {
           const prev = room.members.find(m => m.token === msg.token);
           if (prev) {
+            const wasConnected = prev.connected;
             if (prev.ws && prev.ws !== ws) { try { prev.ws.close(4001, 'Reconectado em outra aba'); } catch {} }
             prev.ws = ws;
             prev.connected = true;
@@ -383,7 +449,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
             }
             boundRoom = room; boundMember = prev;
             sendJSON(ws, { type: 'joined', code, youId: prev.id, token: prev.token, reconnected: true });
-            broadcast(room);
+            broadcast(room, { reschedule: !wasConnected });
             return;
           }
         }
@@ -405,7 +471,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
 
         boundRoom = room; boundMember = member;
         sendJSON(ws, { type: 'joined', code, youId: memberId, token });
-        broadcast(room);
+        broadcast(room, { reschedule: room.status !== 'playing' });
         return;
       }
 
@@ -417,7 +483,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
         if (room.status === 'lobby') {
           if (msg.avatar && AVATAR_NAMES.has(msg.avatar)) me.avatar = msg.avatar;
           if (typeof msg.title === 'string') me.title = sanitizeTitle(msg.title);
-          broadcast(room);
+          broadcast(room, { reschedule: false });
         }
         return;
       }
@@ -435,7 +501,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
           const maxB = Math.max(0, Math.min(5, 10 - room.members.length));
           c.botCount = Math.max(0, Math.min(maxB, Math.floor(msg.botCount)));
         }
-        broadcast(room);
+        broadcast(room, { reschedule: false });
         return;
       }
 
@@ -477,7 +543,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
 
       if (msg.type === 'taunt') {
         const txt = TAUNT_MAP[msg.kind];
-        if (txt) { setSpeech(G, me.id, txt); broadcast(room); }
+        if (txt) { setSpeech(G, me.id, txt); broadcast(room, { reschedule: false }); }
         return;
       }
 
@@ -523,7 +589,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
     broadcast(room);
   }
 
-  // Heartbeat & Idle Room Garbage Collection
+  // Heartbeat & Idle Room Garbage Collection (12s detects silent 4G/proxy drops quickly)
   const hbInterval = setInterval(() => {
     for (const ws of wss.clients) {
       if (!ws.isAlive) { ws.terminate(); continue; }
@@ -538,7 +604,7 @@ export function createServerApp({ port = Number(process.env.PORT) || 3000 } = {}
         rooms.delete(code);
       }
     }
-  }, 25000);
+  }, 12000);
   hbInterval.unref();
 
   return {

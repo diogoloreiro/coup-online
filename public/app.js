@@ -1,4 +1,23 @@
-import { COUP_CREST, SKINS, RIVAL_PORTRAITS } from './assets.js';
+import { COUP_CREST as RAW_CREST, SKINS as RAW_SKINS, RIVAL_PORTRAITS as RAW_RIVALS } from './assets.js';
+
+// Convert base64 data URIs once at boot into lightweight Blob URLs so render() never re-parses hundreds of KB of base64!
+function toBlobUrl(dataUri) {
+  try {
+    if (!dataUri || !dataUri.startsWith('data:') || typeof URL === 'undefined' || !URL.createObjectURL) return dataUri;
+    const [head, b64] = dataUri.split(',');
+    const mime = (head.match(/data:([^;]+)/) || [])[1] || 'image/png';
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([arr], { type: mime }));
+  } catch { return dataUri; }
+}
+const COUP_CREST = toBlobUrl(RAW_CREST);
+const RIVAL_PORTRAITS = Object.fromEntries(Object.entries(RAW_RIVALS).map(([k, v]) => [k, toBlobUrl(v)]));
+const SKINS = Object.fromEntries(Object.entries(RAW_SKINS).map(([role, themes]) => [
+  role,
+  Object.fromEntries(Object.entries(themes).map(([tid, uri]) => [tid, toBlobUrl(uri)])),
+]));
 
 // ============================================================================
 // CONSTANTS & METADATA (100% ANTI-SLOP, ZERO EMOJIS)
@@ -85,6 +104,8 @@ const ui = {
   youId: null,
   room: null,
   G: null,
+  localDeadlineAt: null,
+  localDeadlineTotalMs: 20000,
   targeting: null,
   coupTargetId: null,
   exchangeSel: [],
@@ -94,7 +115,6 @@ const ui = {
   optionsOpen: false,
   logOpen: false,
   skinRole: 'duke',
-  toast: null,
   crt: false,
   sfxOn: savedAudio.sfxOn !== false,
   musicOn: savedAudio.musicOn !== false,
@@ -112,10 +132,11 @@ function portraitOf(role) {
 
 let toastTimer = null;
 function showToast(msg, isErr = false) {
-  ui.toast = { msg, isErr };
+  const layer = document.getElementById('toast-layer');
+  if (!layer) return;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { ui.toast = null; render(); }, 3000);
-  render();
+  layer.innerHTML = `<div class="on-toast ${isErr ? 'err' : ''}">${escHTML(msg)}</div>`;
+  toastTimer = setTimeout(() => { layer.innerHTML = ''; }, 3000);
 }
 
 function showBanner(title, sub, tone = 'gold') {
@@ -326,11 +347,13 @@ function spawnCoins(fromId, toId, n = 1) {
 
 (function initFx() {
   const c = document.getElementById('fx-canvas'), ctx = c.getContext('2d');
-  const motes = Array.from({ length: 22 }, () => ({ x: Math.random(), y: Math.random(), vx: (Math.random()-0.5)*0.012, vy: -0.006-Math.random()*0.013, sz: 1.2+Math.random()*1.8, ph: Math.random()*6.28, a: 0.09+Math.random()*0.15 }));
+  const motes = Array.from({ length: 18 }, () => ({ x: Math.random(), y: Math.random(), vx: (Math.random()-0.5)*0.012, vy: -0.006-Math.random()*0.013, sz: 1.2+Math.random()*1.8, ph: Math.random()*6.28, a: 0.09+Math.random()*0.15 }));
   const resize = () => { c.width = window.innerWidth; c.height = window.innerHeight; };
   resize(); window.addEventListener('resize', resize);
   let last = performance.now();
   const loop = (ts) => {
+    requestAnimationFrame(loop);
+    if (document.hidden) { last = ts; return; }
     const dt = Math.min(0.05, (ts - last) / 1000); last = ts;
     ctx.clearRect(0, 0, c.width, c.height);
     for (const m of motes) {
@@ -368,7 +391,6 @@ function spawnCoins(fromId, toId, n = 1) {
       ctx.save(); ctx.globalAlpha = Math.max(0, 1 - p.life/p.max); ctx.fillStyle = p.col;
       ctx.fillRect(p.x - p.sz/2, p.y - p.sz/2, p.sz, p.kind==='c'?p.sz*0.65:p.sz); ctx.restore();
     }
-    requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
 })();
@@ -414,11 +436,18 @@ const MOODS = {
   const loc = gl.getAttribLocation(prog, 'a_pos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   const uT = gl.getUniformLocation(prog, 'u_time'), uR = gl.getUniformLocation(prog, 'u_res');
   const u1 = gl.getUniformLocation(prog, 'u_c1'), u2 = gl.getUniformLocation(prog, 'u_c2'), u3 = gl.getUniformLocation(prog, 'u_c3');
-  const resize = () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight; gl.viewport(0, 0, canvas.width, canvas.height); };
+  // Half-res internal buffer: shader is already quantized to 220px, saving 75% GPU fill-rate with identical sharpness!
+  const resize = () => {
+    canvas.width = Math.max(240, Math.floor(window.innerWidth * 0.5));
+    canvas.height = Math.max(240, Math.floor(window.innerHeight * 0.5));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  };
   resize(); window.addEventListener('resize', resize);
   const cur = { c1:[...MOODS.menu.c1], c2:[...MOODS.menu.c2], c3:[...MOODS.menu.c3], spd:0.24 };
   let sim = 0, last = performance.now();
   const frame = (ts) => {
+    requestAnimationFrame(frame);
+    if (document.hidden) { last = ts; return; }
     const dt = Math.min(0.05, (ts - last) / 1000); last = ts;
     const tgt = MOODS[bgMood] || MOODS.menu, k = 1 - Math.exp(-dt * 2.5);
     for (let i = 0; i < 3; i++) { cur.c1[i]+=(tgt.c1[i]-cur.c1[i])*k; cur.c2[i]+=(tgt.c2[i]-cur.c2[i])*k; cur.c3[i]+=(tgt.c3[i]-cur.c3[i])*k; }
@@ -426,17 +455,19 @@ const MOODS = {
     gl.uniform1f(uT, sim); gl.uniform2f(uR, canvas.width, canvas.height);
     gl.uniform3fv(u1, cur.c1); gl.uniform3fv(u2, cur.c2); gl.uniform3fv(u3, cur.c3);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-    requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
 })();
 
 // ============================================================================
-// WEBSOCKET CLIENT WITH AUTO-RECONNECT
+// WEBSOCKET CLIENT WITH KEEPALIVE, ZOMBIE-SOCKET RECOVERY & AUTO-RECONNECT
 // ============================================================================
 let ws = null;
 let reconTimer = null;
+let pingTimer = null;
+let pongWatch = null;
 let deadlineTick = null;
+let reconAttempts = 0;
 
 function wsURL() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -444,25 +475,52 @@ function wsURL() {
 }
 
 function send(obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-  else showToast('Reconectando ao servidor...', true);
+  if (ws && ws.readyState === 1) {
+    try { ws.send(JSON.stringify(obj)); return true; } catch {}
+  }
+  showToast('Reconectando ao servidor...', true);
+  if (!ws || ws.readyState > 1) connectWS();
+  return false;
+}
+
+function startKeepalive() {
+  clearInterval(pingTimer);
+  clearTimeout(pongWatch);
+  pingTimer = setInterval(() => {
+    if (!ws || ws.readyState !== 1) return;
+    try { ws.send('{"type":"ping"}'); } catch { return; }
+    clearTimeout(pongWatch);
+    pongWatch = setTimeout(() => {
+      // Half-open zombie socket (4G drop or proxy stall) -> force clean reconnect!
+      if (ws && ws.readyState === 1) {
+        try { ws.close(4002, 'Ping timeout'); } catch {}
+      }
+    }, 6000);
+  }, 15000);
 }
 
 function connectWS() {
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   clearTimeout(reconTimer);
   ui.connState = 'connecting';
-  ws = new WebSocket(wsURL());
-  ws.onopen = () => {
+  const sock = new WebSocket(wsURL());
+  ws = sock;
+  sock.onopen = () => {
+    if (ws !== sock) { try { sock.close(); } catch {} return; }
+    reconAttempts = 0;
     ui.connState = 'open';
-    // Auto-reconnect if we have an active room token!
+    startKeepalive();
     const sess = loadJSON('coup_online_session_v1', null);
     if (sess && sess.code && sess.token && (!urlCode || urlCode === sess.code)) {
       send({ type: 'join_room', code: sess.code, token: sess.token, name: ui.nameInput || 'JOGADOR', avatar: ui.avatar });
     }
-    render();
+    if (ui.screen !== 'playing') render();
   };
-  ws.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
+    clearTimeout(pongWatch);
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type === 'pong') return;
     if (msg.type === 'error') {
       if (msg.msg && msg.msg.includes('não encontrada')) localStorage.removeItem('coup_online_session_v1');
       showToast(msg.msg, true);
@@ -476,19 +534,18 @@ function connectWS() {
     }
     if (msg.type === 'left') {
       localStorage.removeItem('coup_online_session_v1');
-      ui.room = null; ui.G = null; ui.screen = 'home'; ui.targeting = null; ui.coupTargetId = null;
+      ui.room = null; ui.G = null; ui.localDeadlineAt = null; ui.screen = 'home'; ui.targeting = null; ui.coupTargetId = null;
       render();
-      return;
-    }
-    if (msg.type === 'deadline') {
-      if (ui.room) ui.room.deadlineAt = msg.deadlineAt;
-      startDeadlineBar();
       return;
     }
     if (msg.type === 'state') {
       ui.room = msg.room;
       ui.youId = msg.youId;
       ui.G = msg.game;
+      ui.localDeadlineAt = (typeof msg.room.deadlineInMs === 'number' && msg.room.deadlineInMs > 0)
+        ? (Date.now() + msg.room.deadlineInMs)
+        : null;
+      ui.localDeadlineTotalMs = msg.room.deadlineTotalMs || ((msg.room.config.timerSec || 20) * 1000);
       ui.screen = msg.room.status === 'playing' && msg.game ? 'playing' : 'lobby';
       if (!ui.G || ui.G.phase !== 'ACTION_SELECT') { ui.targeting = null; ui.coupTargetId = null; }
       if (!ui.G || ui.G.phase !== 'AMBASSADOR_EXCHANGE') ui.exchangeSel = [];
@@ -498,12 +555,31 @@ function connectWS() {
       if (Array.isArray(msg.events)) handleEvents(msg.events);
     }
   };
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ws = null;
+    clearInterval(pingTimer);
+    clearTimeout(pongWatch);
     ui.connState = 'closed';
-    render();
-    reconTimer = setTimeout(connectWS, 1800);
+    if (ui.screen !== 'playing') render();
+    else showToast('Conexão oscilou — reconectando...', true);
+    const delay = Math.min(3500, 900 + reconAttempts * 600);
+    reconAttempts++;
+    reconTimer = setTimeout(connectWS, delay);
   };
 }
+
+// Instant recovery when returning from background tab / WhatsApp or regaining 4G/Wi-Fi
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!ws || ws.readyState > 1) { connectWS(); return; }
+  if (ws.readyState === 1) {
+    try { ws.send('{"type":"ping"}'); } catch { connectWS(); return; }
+    clearTimeout(pongWatch);
+    pongWatch = setTimeout(() => { if (ws && ws.readyState === 1) { try { ws.close(4002, 'Wake timeout'); } catch {} } }, 4000);
+  }
+});
+window.addEventListener('online', () => { if (!ws || ws.readyState > 1) connectWS(); });
 
 function handleEvents(events) {
   for (const e of events) {
@@ -536,14 +612,16 @@ function handleEvents(events) {
 
 function startDeadlineBar() {
   clearInterval(deadlineTick);
-  if (!ui.room || !ui.room.deadlineAt || ui.screen !== 'playing') return;
-  const totalMs = Math.max(1000, (ui.room.config.timerSec || 20) * 1000);
-  deadlineTick = setInterval(() => {
+  if (!ui.localDeadlineAt || ui.screen !== 'playing') return;
+  const totalMs = Math.max(1000, ui.localDeadlineTotalMs || 20000);
+  const update = () => {
     const fill = document.getElementById('timer-fill');
-    if (!fill || !ui.room || !ui.room.deadlineAt) { clearInterval(deadlineTick); return; }
-    const rem = Math.max(0, ui.room.deadlineAt - Date.now());
+    if (!fill || !ui.localDeadlineAt) { clearInterval(deadlineTick); return; }
+    const rem = Math.max(0, ui.localDeadlineAt - Date.now());
     fill.style.width = Math.min(100, (rem / totalMs) * 100) + '%';
-  }, 80);
+  };
+  update();
+  deadlineTick = setInterval(update, 100);
 }
 
 function syncMood() {
@@ -666,7 +744,6 @@ function render() {
   audio.sfxOn = ui.sfxOn; audio.musicOn = ui.musicOn; audio.ambOn = ui.ambOn; audio.sfxVol = ui.sfxVol; audio.musicVol = ui.musicVol; audio.syncLevels();
 
   const root = document.getElementById('root');
-  const toastHTML = ui.toast ? `<div class="on-toast ${ui.toast.isErr ? 'err' : ''}">${escHTML(ui.toast.msg)}</div>` : '';
   const connBadge = `<span class="on-conn-pill ${ui.connState !== 'open' ? 'warn' : ''}">${ui.connState === 'open' ? 'ONLINE' : 'CONECTANDO...'}</span>`;
 
   // === SCREEN 1: ONLINE HOME ===
@@ -713,7 +790,7 @@ function render() {
           <button class="ml-btn-dark" data-open-opt="1">${ICO.gear} SOM</button>
         </div>
       </footer>
-    </main>${renderModals()}${toastHTML}`;
+    </main>${renderModals()}`;
     bindEvents();
     return;
   }
@@ -810,7 +887,7 @@ function render() {
         </div>
       </section>
       <div style="font-size:0.72rem;color:var(--papel-dim)">Compartilhe o código <strong>${escHTML(room.code)}</strong> ou o link no WhatsApp/Discord.</div>
-    </main>${renderModals()}${toastHTML}`;
+    </main>${renderModals()}`;
     bindEvents();
     return;
   }
@@ -850,7 +927,7 @@ function render() {
   const hasMyRole = (r) => myAlive.some(c => c.role === r);
 
   // Center Focus Prompt
-  const timerHTML = room.deadlineAt ? `<div class="timer-bar"><div id="timer-fill" class="timer-fill" style="width:100%"></div></div>` : '';
+  const timerHTML = ui.localDeadlineAt ? `<div class="timer-bar"><div id="timer-fill" class="timer-fill" style="width:100%"></div></div>` : '';
   let focusHTML = '';
   if (ui.targeting) {
     focusHTML = `<div class="notice-card"><h3>ESCOLHA O ALVO (${actMetaLocal(G, ui.targeting).label.toUpperCase()})</h3><p>Clique em um oponente acima.</p><button class="btn btn-slate btn-sm" data-cancel-target="1">CANCELAR</button></div>`;
@@ -1128,7 +1205,7 @@ function render() {
         </div>`}
       </section>
     </main>
-  </div>${coupModal}${exchModal}${spyModal}${endModal}${renderModals()}${toastHTML}`;
+  </div>${coupModal}${exchModal}${spyModal}${endModal}${renderModals()}`;
 
   bindEvents();
 }
