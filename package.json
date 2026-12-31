@@ -1,0 +1,17 @@
+{
+  "name": "coup-online",
+  "version": "1.0.0",
+  "description": "COUP: A Corte da Traição — Multiplayer Online Autoritativo (Node.js + WebSocket)",
+  "type": "module",
+  "main": "server/index.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node test/multiplayer.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
